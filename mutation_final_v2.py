@@ -86,6 +86,19 @@ def setup_korean_font() -> None:
             plt.rcParams["axes.unicode_minus"] = False
             return
 
+    # Streamlit Cloud 등에서 fonts-nanum 설치 시 경로에서 직접 등록
+    nanum_paths = [
+        "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+        "/usr/share/fonts/truetype/nanum/NanumBarunGothic.ttf",
+    ]
+    for np_path in nanum_paths:
+        if Path(np_path).exists():
+            font_manager.fontManager.addfont(np_path)
+            prop = font_manager.FontProperties(fname=np_path)
+            plt.rcParams["font.family"] = prop.get_name()
+            plt.rcParams["axes.unicode_minus"] = False
+            return
+
     # 리눅스/서버 환경에서는 fc-match로 한글 지원 폰트 파일 경로를 직접 탐색
     try:
         font_path = subprocess.check_output(
