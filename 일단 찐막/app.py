@@ -1,15 +1,19 @@
 """
-Streamlit 웹 앱 (v2): 다중 유전자 포화 돌연변이 & 치명도 분석기
-- mutation_final_v2.py의 분석·시각화 엔진을 웹 인터페이스로 연결
+Streamlit 웹 앱 (v3): 다중 유전자 포화 돌연변이 & 치명도 분석기
+- mutation_final_v3.py의 분석·시각화 엔진을 웹 인터페이스로 연결
 - 실행: streamlit run app.py
 """
 
 from pathlib import Path
+import sys
 import tempfile
 import pandas as pd
 import streamlit as st
 
-from mutation_final_v2 import (
+# 현재 app.py가 있는 폴더를 모듈 검색 경로에 추가
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from mutation_final_v3 import (
     BASES,
     DEFAULT_GENES,
     HAS_BIOPYTHON,
@@ -49,7 +53,7 @@ def run_full_pipeline(genes_dict: dict, utrs_dict: dict) -> dict:
         ignore_index=True,
     )
 
-    tmp_dir = Path(tempfile.mkdtemp(prefix="mut_v2_"))
+    tmp_dir = Path(tempfile.mkdtemp(prefix="mut_v3_"))
     p1 = tmp_dir / "1_gene_ratio_comparison.png"
     p2 = tmp_dir / "2_codon_position_wobble.png"
     p3 = tmp_dir / "3_vulnerability_heatmap.png"
