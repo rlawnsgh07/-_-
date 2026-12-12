@@ -1,9 +1,10 @@
 """
-최종 과제용 코드 (v3): 다중 유전자 포화 돌연변이 분석 및 한국어 시각화 파이프라인
+최종 과제용 코드 (v3.5): 다중 유전자 포화 돌연변이 분석, ClinVar 실시간 검증 및 한국어 시각화 파이프라인
 - 기본 대상 유전자: INS, HBB, KRAS, TP53, CFTR, BRCA1 (원하는 유전자 직접 입력도 가능)
 - 단독 실행: python mutation_final_v3.py
 """
 
+import re
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -61,6 +62,24 @@ AA_FULL_NAME = {
 }
 
 AA_KO_SHORT = {k: v.split(" (")[0] for k, v in AA_FULL_NAME.items()}
+
+AA3_TO_1 = {
+    "ALA": "A", "ARG": "R", "ASN": "N", "ASP": "D", "CYS": "C",
+    "GLN": "Q", "GLU": "E", "GLY": "G", "HIS": "H", "ILE": "I",
+    "LEU": "L", "LYS": "K", "MET": "M", "PHE": "F", "PRO": "P",
+    "SER": "S", "THR": "T", "TRP": "W", "TYR": "Y", "VAL": "V",
+    "TER": "*", "STP": "*",
+}
+
+# 대표 ClinVar 병원성(Pathogenic) 벤치마크 변이 (오프라인/히트맵 마커용)
+KNOWN_CLINVAR_PATHOGENIC = [
+    {"gene": "INS", "hgvs_c": "c.287G>A", "aa_change": "C96Y", "disease": "신생아 당뇨병 (PNDM)", "clinvar_sig": "Pathogenic"},
+    {"gene": "HBB", "hgvs_c": "c.20A>T", "aa_change": "E7V", "disease": "겸상적혈구빈혈", "clinvar_sig": "Pathogenic"},
+    {"gene": "KRAS", "hgvs_c": "c.35G>A", "aa_change": "G12D", "disease": "췌장암·대장암 드라이버", "clinvar_sig": "Pathogenic"},
+    {"gene": "TP53", "hgvs_c": "c.524G>A", "aa_change": "R175H", "disease": "리-프라우메니 증후군 / 다수 암종", "clinvar_sig": "Pathogenic"},
+    {"gene": "CFTR", "hgvs_c": "c.1624G>T", "aa_change": "G542*", "disease": "낭포성 섬유증 (Cystic Fibrosis)", "clinvar_sig": "Pathogenic"},
+    {"gene": "BRCA1", "hgvs_c": "c.4327C>T", "aa_change": "R1443*", "disease": "유전성 유방암·난소암 증후군", "clinvar_sig": "Pathogenic"},
+]
 
 
 def setup_korean_font() -> None:
@@ -210,7 +229,7 @@ def fetch_genes_from_ncbi(gene_list: List[str], save_path: Path, utr_path: Path)
             handle = Entrez.esearch(db="nucleotide", term=query, retmax=1)
             id_list = Entrez.read(handle).get("IdList", [])
             handle.close()
-            time.sleep(0.4)
+            time.sleep(0.35)
             if not id_list:
                 print(f"  -> '{gene}' 검색 결과 없음")
                 continue
@@ -218,7 +237,7 @@ def fetch_genes_from_ncbi(gene_list: List[str], save_path: Path, utr_path: Path)
             gb_handle = Entrez.efetch(db="nucleotide", id=id_list[0], rettype="gb", retmode="text")
             gb_record = SeqIO.read(gb_handle, "genbank")
             gb_handle.close()
-            time.sleep(0.4)
+            time.sleep(0.35)
         except Exception as exc:
             print(f"  -> '{gene}' 다운로드 실패: {exc}")
             continue
@@ -414,6 +433,132 @@ def analyze_gene(gene_name: str, dna_seq: str, utr3: str = "") -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def _parse_clinvar_title(title: str) -> Tuple[Optional[str], Optional[str]]:
+    """ClinVar 변이 제목에서 c.123A>G 표기와 p.Arg175His(-> R175H) 표기를 추출합니다."""
+    hgvs_c = None
+    aa_short = None
+
+    m_c = re.search(r"c\.(\d+)([ACGT])>([ACGT])", title)
+    if m_c:
+        hgvs_c = f"c.{m_c.group(1)}{m_c.group(2)}>{m_c.group(3)}"
+
+    m_p = re.search(r"p\.([A-Z][a-z]{2})(\d+)([A-Z][a-z]{2}|\*)", title)
+    if m_p:
+        aa1 = AA3_TO_1.get(m_p.group(1).upper())
+        aa2 = "*" if m_p.group(3) == "*" else AA3_TO_1.get(m_p.group(3).upper())
+        if aa1 and aa2:
+            aa_short = f"{aa1}{m_p.group(2)}{aa2}"
+
+    return hgvs_c, aa_short
+
+
+def fetch_clinvar_validation(all_df: pd.DataFrame, max_per_group: int = 80) -> Tuple[pd.DataFrame, pd.DataFrame, str]:
+    """
+    실시간 NCBI ClinVar API에서 Pathogenic 및 Benign 단일 염기 변이를 조회해
+    우리 알고리즘의 치명도 점수와 교차 검증합니다.
+    실패 시 대표 병원성 변이 벤치마크로 자동 대체(Fallback)합니다.
+    """
+    genes = list(all_df["gene"].unique())
+
+    # 1. 대표 병원성 변이 벤치마크 매칭 (항상 수행)
+    bench_rows = []
+    for item in KNOWN_CLINVAR_PATHOGENIC:
+        g = item["gene"]
+        if g not in genes:
+            continue
+        gdf = all_df[all_df["gene"] == g]
+        matched = gdf[gdf["hgvs_c"] == item["hgvs_c"]]
+        if matched.empty:
+            matched = gdf[gdf["aa_change"] == item["aa_change"]]
+        if not matched.empty:
+            row = matched.iloc[0]
+            pct_rank = (gdf["severity_score"] <= row["severity_score"]).mean() * 100
+            bench_rows.append({
+                "유전자": g,
+                "변이 (HGVS)": row["hgvs_c"],
+                "아미노산 변화": row["aa_change"],
+                "돌연변이 유형": row["mutation_type_ko"],
+                "예측 치명도(점)": float(row["severity_score"]),
+                "유전자 내 상위 백분위": f"상위 {100 - pct_rank:.1f}%",
+                "ClinVar 임상 판정": item["clinvar_sig"],
+                "관련 질환": item["disease"],
+                "codon_idx": int(row["codon_idx"]),
+                "new_base": row["new_base"],
+            })
+    bench_df = pd.DataFrame(bench_rows)
+
+    if max_per_group <= 0:
+        return pd.DataFrame(), bench_df, "대표 병원성 변이 벤치마크 검증 모드"
+
+    # 2. 실시간 NCBI ClinVar API 조회 (Pathogenic vs Benign 대조)
+    if not HAS_BIOPYTHON:
+        return pd.DataFrame(), bench_df, "Biopython 미설치로 대표 벤치마크 모드 사용"
+
+    Entrez.email = Entrez_EMAIL
+    live_records = []
+    groups = [
+        ("Pathogenic (병원성)", '"clinsig pathogenic"[Properties]'),
+        ("Benign (양성)", '"clinsig benign"[Properties]'),
+    ]
+
+    try:
+        for gene in genes:
+            gdf = all_df[all_df["gene"] == gene]
+            if gdf.empty:
+                continue
+            by_c = gdf.set_index("hgvs_c")
+            by_aa = gdf.drop_duplicates("aa_change").set_index("aa_change")
+
+            for label, prop_filter in groups:
+                query = f"{gene}[Gene Name] AND single_nucleotide_variant[Variant Type] AND {prop_filter}"
+                h_search = Entrez.esearch(db="clinvar", term=query, retmax=max_per_group)
+                id_list = Entrez.read(h_search).get("IdList", [])
+                h_search.close()
+                time.sleep(0.35)
+                if not id_list:
+                    continue
+
+                h_sum = Entrez.esummary(db="clinvar", id=",".join(id_list[:max_per_group]))
+                summary_data = Entrez.read(h_sum)
+                h_sum.close()
+                time.sleep(0.35)
+
+                doc_list = summary_data.get("DocumentSummarySet", {}).get("DocumentSummary", [])
+                seen_keys = set()
+                for doc in doc_list:
+                    title = str(doc.get("title", ""))
+                    hgvs_c, aa_short = _parse_clinvar_title(title)
+                    matched_row = None
+                    if hgvs_c and hgvs_c in by_c.index:
+                        matched_row = by_c.loc[hgvs_c]
+                        if isinstance(matched_row, pd.DataFrame):
+                            matched_row = matched_row.iloc[0]
+                    elif aa_short and aa_short in by_aa.index:
+                        matched_row = by_aa.loc[aa_short]
+
+                    if matched_row is not None:
+                        uniq_key = (gene, matched_row["hgvs_c"], label)
+                        if uniq_key in seen_keys:
+                            continue
+                        seen_keys.add(uniq_key)
+                        live_records.append({
+                            "유전자": gene,
+                            "ClinVar 그룹": label,
+                            "변이 (HGVS)": matched_row["hgvs_c"],
+                            "아미노산 변화": matched_row["aa_change"],
+                            "돌연변이 유형": matched_row["mutation_type_ko"],
+                            "예측 치명도(점)": float(matched_row["severity_score"]),
+                            "ClinVar 원문": title[:60],
+                        })
+
+        live_df = pd.DataFrame(live_records)
+        if not live_df.empty:
+            return live_df, bench_df, f"NCBI ClinVar 실시간 매칭 완료 (총 {len(live_df)}건 검증)"
+        return pd.DataFrame(), bench_df, "NCBI ClinVar 매칭 변이 0건 -> 대표 벤치마크 사용"
+    except Exception as exc:
+        return pd.DataFrame(), bench_df, f"NCBI ClinVar 연결 지연({exc}) -> 대표 벤치마크 자동 전환"
+
+
 def self_test() -> bool:
     """단위 검증: 캠벨 9자리 서열(ATGAAGTAA)에서 기존 방식(서열 전체 번역)과 결과 비교."""
     test = "ATGAAGTAA"
@@ -549,13 +694,18 @@ def plot_2_codon_wobble(all_df: pd.DataFrame, out_path: Path) -> None:
     plt.close()
 
 
-def plot_3_vulnerability_heatmap(all_df: pd.DataFrame, out_path: Path) -> None:
-    """3) 유전자별 위치 위험도 히트맵 (가로: 코돈 위치, 세로: 치환 후 염기, 색: 최대 치명도)."""
+def plot_3_vulnerability_heatmap(
+    all_df: pd.DataFrame,
+    out_path: Path,
+    clinvar_markers: Optional[pd.DataFrame] = None,
+) -> None:
+    """3) 유전자별 위치 위험도 히트맵 + ClinVar 대표 병원성 변이 마커(★)."""
     genes = list(all_df["gene"].unique())
     n_genes = len(genes)
     cmap = LinearSegmentedColormap.from_list("sev_cmap", ["#d1fae5", "#fde047", "#f97316", "#b91c1c"])
 
     fig, axes = plt.subplots(n_genes, 1, figsize=(13, 2.2 * n_genes + 1.0), squeeze=False)
+    base_to_y = {b: i for i, b in enumerate(BASES)}
 
     im = None
     for idx, gene_name in enumerate(genes):
@@ -575,11 +725,31 @@ def plot_3_vulnerability_heatmap(all_df: pd.DataFrame, out_path: Path) -> None:
         ax.set_yticklabels([f"→{b}" for b in BASES], fontweight="bold")
         ax.set_title(f"{gene_name} (총 {pivot.shape[1]}개 코돈)", fontsize=11, fontweight="bold", loc="right")
         ax.set_ylabel("치환 후 염기")
+
+        if clinvar_markers is not None and not clinvar_markers.empty:
+            sub_m = clinvar_markers[clinvar_markers["유전자"] == gene_name]
+            for _, mrow in sub_m.iterrows():
+                cx = float(mrow["codon_idx"])
+                cy = float(base_to_y.get(mrow["new_base"], 0))
+                ax.scatter([cx], [cy], marker="*", s=220, color="#111827", edgecolor="white", linewidth=0.9, zorder=5)
+                ax.annotate(
+                    f"ClinVar {mrow['아미노산 변화']} ({mrow['예측 치명도(점)']:.0f}점)",
+                    xy=(cx, cy),
+                    xytext=(8, -8),
+                    textcoords="offset points",
+                    fontsize=8.5,
+                    fontweight="bold",
+                    color="#111827",
+                    bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="#111827", alpha=0.9),
+                    zorder=6,
+                )
+
         if idx == n_genes - 1:
             ax.set_xlabel("코돈 번호 (5' → 3' 방향)")
 
     fig.suptitle(
-        "유전자별 위치 위험도 지도\n(각 칸 = 해당 코돈의 1·2·3번째 자리 중 하나가 그 염기로 바뀌었을 때의 최대 치명도)",
+        "유전자별 위치 위험도 지도 & ClinVar 대표 병원성 변이 위치 (★)\n"
+        "(각 칸 = 해당 코돈의 1·2·3번째 자리 중 하나가 그 염기로 바뀌었을 때의 최대 치명도)",
         fontsize=12, fontweight="bold", x=0.47, y=0.985,
     )
     fig.subplots_adjust(right=0.91, hspace=0.65, top=0.91)
@@ -691,6 +861,84 @@ def plot_4_top10_critical(all_df: pd.DataFrame, out_path: Path) -> Tuple[pd.Data
     return top10_display, aa_display
 
 
+def plot_5_clinvar_validation(
+    live_df: pd.DataFrame,
+    bench_df: pd.DataFrame,
+    out_path: Path,
+) -> None:
+    """5) ClinVar 임상 변이 검증 그래프 (Pathogenic vs Benign 분포 비교 & 대표 병원성 변이 점수)."""
+    fig, axes = plt.subplots(1, 2, figsize=(14.5, 5.2), gridspec_kw={"width_ratios": [1, 1.15]})
+
+    if not live_df.empty and live_df["ClinVar 그룹"].nunique() >= 1:
+        groups = ["Benign (양성)", "Pathogenic (병원성)"]
+        data_by_g = [
+            live_df[live_df["ClinVar 그룹"] == g]["예측 치명도(점)"].values
+            for g in groups
+        ]
+        valid_groups = [g for g, d in zip(groups, data_by_g) if len(d) > 0]
+        valid_data = [d for d in data_by_g if len(d) > 0]
+
+        bp = axes[0].boxplot(
+            valid_data,
+            labels=[f"{g}\n(n={len(d)}건)" for g, d in zip(valid_groups, valid_data)],
+            patch_artist=True,
+            widths=0.42,
+            medianprops=dict(color="#111827", linewidth=2),
+        )
+        box_colors = ["#10b981" if "Benign" in g else "#dc2626" for g in valid_groups]
+        for patch, c in zip(bp["boxes"], box_colors):
+            patch.set_facecolor(c)
+            patch.set_alpha(0.75)
+
+        for idx, d in enumerate(valid_data, start=1):
+            mean_v = float(np.mean(d))
+            axes[0].scatter([idx], [mean_v], color="#facc15", edgecolor="#111827", s=90, zorder=5, label="평균 점수" if idx == 1 else "")
+            axes[0].text(idx + 0.16, mean_v, f"평균 {mean_v:.1f}점", va="center", fontweight="bold", fontsize=9.5)
+
+        axes[0].set_title("NCBI ClinVar 실시간 변이 그룹별 치명도 비교", fontsize=12, fontweight="bold", pad=10)
+        axes[0].set_ylabel("알고리즘 예측 치명도 점수 (0~100점)")
+        axes[0].set_ylim(-5, 108)
+        axes[0].legend(loc="upper left", frameon=False)
+    else:
+        axes[0].text(
+            0.5, 0.5,
+            "실시간 ClinVar 대조 데이터가 없거나\n오프라인 모드로 실행되었습니다.\n(우측 대표 병원성 변이 검증 결과 참조)",
+            ha="center", va="center", fontsize=10.5, color="#4b5563",
+        )
+        axes[0].set_title("NCBI ClinVar 실시간 변이 그룹별 비교", fontsize=12, fontweight="bold", pad=10)
+        axes[0].set_xticks([])
+        axes[0].set_yticks([])
+
+    if not bench_df.empty:
+        b_sorted = bench_df.iloc[::-1].copy()
+        labels = b_sorted["유전자"] + " " + b_sorted["아미노산 변화"] + " (" + b_sorted["변이 (HGVS)"] + ")"
+        scores = b_sorted["예측 치명도(점)"].values
+        bars = axes[1].barh(labels, scores, color="#b91c1c", edgecolor="white", height=0.55)
+        axes[1].axvline(50, color="#6b7280", linestyle="--", linewidth=1, label="고위험 기준선 (50점)")
+        axes[1].set_title("ClinVar 등재 대표 병원성(Pathogenic) 변이 예측 점수", fontsize=12, fontweight="bold", pad=10)
+        axes[1].set_xlabel("예측 치명도 점수 (0~100점)")
+        axes[1].set_xlim(0, 115)
+        for bar, sc in zip(bars, scores):
+            axes[1].text(bar.get_width() + 1.2, bar.get_y() + bar.get_height() / 2, f"{sc:.1f}점", va="center", fontweight="bold", fontsize=9.5)
+        axes[1].legend(loc="lower right", frameon=False)
+    else:
+        axes[1].text(
+            0.5, 0.5,
+            "선택된 유전자에 해당하는 대표 벤치마크 변이가 없습니다.",
+            ha="center", va="center", fontsize=10.5, color="#4b5563",
+        )
+        axes[1].set_xticks([])
+        axes[1].set_yticks([])
+
+    for ax in axes:
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+    plt.tight_layout(w_pad=2.8)
+    plt.savefig(out_path, dpi=180, bbox_inches="tight")
+    plt.close()
+
+
 def load_utr_fasta(utr_path: Path) -> Dict[str, str]:
     """3'UTR FASTA를 읽습니다 (없으면 빈 딕셔너리)."""
     if not utr_path.exists() or not HAS_BIOPYTHON:
@@ -728,10 +976,14 @@ def main() -> None:
                        ignore_index=True)
     print(f"총 {len(all_df):,}개 단일 염기 치환 분석 완료")
 
+    live_cv_df, bench_cv_df, cv_status = fetch_clinvar_validation(all_df)
+    print(f"[ClinVar 검증] {cv_status}")
+
     summary_df = plot_1_gene_comparison(all_df, OUT_DIR / "1_gene_ratio_comparison.png")
     plot_2_codon_wobble(all_df, OUT_DIR / "2_codon_position_wobble.png")
-    plot_3_vulnerability_heatmap(all_df, OUT_DIR / "3_vulnerability_heatmap.png")
+    plot_3_vulnerability_heatmap(all_df, OUT_DIR / "3_vulnerability_heatmap.png", clinvar_markers=bench_cv_df)
     top10_codons, aa_rank = plot_4_top10_critical(all_df, OUT_DIR / "4_top10_critical_codons.png")
+    plot_5_clinvar_validation(live_cv_df, bench_cv_df, OUT_DIR / "5_clinvar_validation.png")
 
     stoploss = (all_df[all_df["mutation_type"] == "Stop-loss"]
                 .groupby("gene").agg(orig_len=("orig_len", "first"), mut_len=("mut_len", "max"))
@@ -741,6 +993,12 @@ def main() -> None:
     top10_codons.to_csv(OUT_DIR / "top10_critical_codons.csv", index=False, encoding="utf-8-sig")
     aa_rank.to_csv(OUT_DIR / "severity_by_amino_acid.csv", index=False, encoding="utf-8-sig")
     all_df.to_csv(OUT_DIR / "all_mutations.csv", index=False, encoding="utf-8-sig")
+    if not bench_cv_df.empty:
+        bench_cv_df.drop(columns=["codon_idx", "new_base"], errors="ignore").to_csv(
+            OUT_DIR / "clinvar_benchmark.csv", index=False, encoding="utf-8-sig"
+        )
+    if not live_cv_df.empty:
+        live_cv_df.to_csv(OUT_DIR / "clinvar_live_validation.csv", index=False, encoding="utf-8-sig")
 
     print("\n=== 유전자별 돌연변이 요약 ===")
     print(summary_df.to_string(index=False))
@@ -748,7 +1006,7 @@ def main() -> None:
     print(stoploss.to_string())
     print("\n=== 가장 치명적인 코돈 Top 10 ===")
     print(top10_codons.to_string(index=False))
-    print(f"\n모든 표(CSV)와 한국어 그래프 4종이 '{OUT_DIR.resolve()}' 폴더에 저장되었습니다.")
+    print(f"\n모든 표(CSV)와 한국어 그래프 5종이 '{OUT_DIR.resolve()}' 폴더에 저장되었습니다.")
 
 
 if __name__ == "__main__":
