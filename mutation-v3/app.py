@@ -1,6 +1,6 @@
 """
-Streamlit 웹 앱 (v3.5): 다중 유전자 포화 돌연변이 & 치명도 분석기 + ClinVar 실시간 검증
-- mutation_final_v3.py의 분석·시각화·ClinVar 검증 엔진을 웹 인터페이스로 연결
+Streamlit 웹 앱 (v3.6): 다중 유전자 포화 돌연변이 & 치명도 분석기
+- mutation_final_v3.py의 분석·시각화 엔진을 웹 인터페이스로 연결
 - 실행: streamlit run app.py
 """
 
@@ -18,7 +18,6 @@ from mutation_final_v3 import (
     HAS_BIOPYTHON,
     analyze_gene,
     create_fallback_fasta,
-    fetch_clinvar_validation,
     fetch_genes_from_ncbi,
     load_multifasta,
     load_utr_fasta,
@@ -26,7 +25,6 @@ from mutation_final_v3 import (
     plot_2_codon_wobble,
     plot_3_vulnerability_heatmap,
     plot_4_top10_critical,
-    plot_5_clinvar_validation,
     self_test,
     setup_korean_font,
 )
@@ -42,35 +40,28 @@ setup_korean_font()
 st.title("🧬 다중 유전자 CDS 포화 돌연변이 & 치명도 분석기")
 st.caption(
     "유전자 CDS의 모든 염기 위치에 대해 단일 염기 치환을 시뮬레이션하고, "
-    "코돈 위치별 축퇴성(Wobble) 효과·위험 구간 히트맵·코돈별 치명도·NCBI ClinVar 임상 변이 검증까지 한 번에 수행합니다."
+    "코돈 위치별 축퇴성(Wobble) 효과·위험 구간 히트맵·코돈별 치명도까지 한 번에 분석합니다."
 )
 
 
 @st.cache_data(show_spinner=False)
-def run_full_pipeline(genes_dict: dict, utrs_dict: dict, enable_live_clinvar: bool = True) -> dict:
-    """분석, ClinVar 검증 및 5종 그래프·요약 표 생성을 캐싱해 빠르게 표시합니다."""
+def run_full_pipeline(genes_dict: dict, utrs_dict: dict) -> dict:
+    """분석 및 4종 그래프·요약 표 생성을 캐싱해 빠르게 표시합니다."""
     all_df = pd.concat(
         [analyze_gene(name, seq, utrs_dict.get(name, "")) for name, seq in genes_dict.items()],
         ignore_index=True,
     )
 
-    if enable_live_clinvar:
-        live_cv_df, bench_cv_df, cv_status = fetch_clinvar_validation(all_df)
-    else:
-        live_cv_df, bench_cv_df, cv_status = fetch_clinvar_validation(all_df, max_per_group=0)
-
-    tmp_dir = Path(tempfile.mkdtemp(prefix="mut_v35_"))
+    tmp_dir = Path(tempfile.mkdtemp(prefix="mut_v36_"))
     p1 = tmp_dir / "1_gene_ratio_comparison.png"
     p2 = tmp_dir / "2_codon_position_wobble.png"
     p3 = tmp_dir / "3_vulnerability_heatmap.png"
     p4 = tmp_dir / "4_top10_critical_codons.png"
-    p5 = tmp_dir / "5_clinvar_validation.png"
 
     summary_df = plot_1_gene_comparison(all_df, p1)
     plot_2_codon_wobble(all_df, p2)
-    plot_3_vulnerability_heatmap(all_df, p3, clinvar_markers=bench_cv_df)
+    plot_3_vulnerability_heatmap(all_df, p3)
     top10_codons, aa_rank = plot_4_top10_critical(all_df, p4)
-    plot_5_clinvar_validation(live_cv_df, bench_cv_df, p5)
 
     stoploss_df = (
         all_df[all_df["mutation_type"] == "Stop-loss"]
@@ -94,14 +85,10 @@ def run_full_pipeline(genes_dict: dict, utrs_dict: dict, enable_live_clinvar: bo
         "top10_codons": top10_codons,
         "aa_rank": aa_rank,
         "stoploss_df": stoploss_df,
-        "live_cv_df": live_cv_df,
-        "bench_cv_df": bench_cv_df,
-        "cv_status": cv_status,
         "img_1": p1.read_bytes(),
         "img_2": p2.read_bytes(),
         "img_3": p3.read_bytes(),
         "img_4": p4.read_bytes(),
-        "img_5": p5.read_bytes(),
     }
 
 
@@ -115,7 +102,6 @@ with st.sidebar:
             "DNA 서열 직접 입력 (검증용)",
         ],
     )
-    enable_clinvar = st.checkbox("NCBI ClinVar 실시간 검증 연동", value=True)
 
     if mode == "NCBI 유전자 자동 분석 (기본 6종)":
         gene_text = st.text_input(
@@ -179,13 +165,11 @@ if not genes_dict:
     st.info("왼쪽 사이드바에서 분석 대상을 고르고 **분석 실행** 버튼을 눌러주세요.")
     st.stop()
 
-with st.spinner("포화 돌연변이 시뮬레이션 및 ClinVar 임상 검증 진행 중..."):
-    res = run_full_pipeline(genes_dict, utrs_dict, enable_live_clinvar=enable_clinvar)
+with st.spinner("포화 돌연변이 시뮬레이션 및 그래프 생성 중..."):
+    res = run_full_pipeline(genes_dict, utrs_dict)
 
 all_df = res["all_df"]
 summary_df = res["summary_df"]
-bench_cv_df = res["bench_cv_df"]
-live_cv_df = res["live_cv_df"]
 
 c1, c2, c3, c4 = st.columns(4)
 c1.metric("분석 유전자 수", f"{len(genes_dict)}개")
@@ -193,11 +177,10 @@ c2.metric("총 단일 염기 치환 수", f"{len(all_df):,}건")
 c3.metric("전체 평균 치명도", f"{all_df['severity_score'].mean():.1f}점")
 c4.metric("알고리즘 단위 검증", "27/27 일치" if self_test() else "확인 필요")
 
-tab1, tab2, tab3, tab4, tab5 = st.tabs([
+tab1, tab2, tab3, tab4 = st.tabs([
     "📊 유전자별 비율 & 치명도",
     "🧬 코돈 위치 (Wobble)",
     "🔥 위험 구간 히트맵 & Top 10",
-    "🩺 ClinVar 임상 변이 검증",
     "🔍 종결소실 & 변이 상세 조회",
 ])
 
@@ -216,7 +199,7 @@ with tab2:
     st.info("코돈 3번째 자리(Wobble)는 아미노산이 바뀌지 않는 침묵(Silent) 돌연변이 비율이 압도적으로 높고, 1·2번째 자리는 대부분 과오·종결 돌연변이로 이어집니다.")
 
 with tab3:
-    st.subheader("유전자별 위치 위험도 지도 (히트맵 & ClinVar 마커)")
+    st.subheader("유전자별 위치 위험도 지도 (히트맵)")
     st.image(res["img_3"], use_container_width=True)
     st.subheader("가장 치명적인 코돈 Top 10 & 아미노산별 평균 치명도")
     st.image(res["img_4"], use_container_width=True)
@@ -230,35 +213,6 @@ with tab3:
         st.dataframe(res["aa_rank"], use_container_width=True, hide_index=True)
 
 with tab4:
-    st.subheader("NCBI ClinVar 임상 변이 데이터베이스 교차 검증")
-    st.caption(f"상태: {res['cv_status']}")
-    st.image(res["img_5"], use_container_width=True)
-
-    if not live_cv_df.empty:
-        grp_summary = (
-            live_cv_df.groupby("ClinVar 그룹")
-            .agg(
-                매칭_변이_수=("예측 치명도(점)", "count"),
-                평균_치명도=("예측 치명도(점)", "mean"),
-                중앙값=("예측 치명도(점)", "median"),
-            )
-            .reset_index()
-        )
-        grp_summary["평균_치명도"] = grp_summary["평균_치명도"].round(2)
-        grp_summary["중앙값"] = grp_summary["중앙값"].round(2)
-        st.markdown("**실시간 ClinVar 그룹별 예측 치명도 요약**")
-        st.dataframe(grp_summary, use_container_width=True, hide_index=True)
-
-    if not bench_cv_df.empty:
-        st.markdown("**대표 임상 병원성(Pathogenic) 변이 상세 검증표**")
-        display_bench = bench_cv_df.drop(columns=["codon_idx", "new_base"], errors="ignore")
-        st.dataframe(display_bench, use_container_width=True, hide_index=True)
-
-    if not live_cv_df.empty:
-        with st.expander("실시간 조회된 전체 ClinVar 매칭 변이 목록 보기"):
-            st.dataframe(live_cv_df, use_container_width=True, hide_index=True)
-
-with tab5:
     st.subheader("종결소실(Stop-loss) 시 3'UTR 연장 길이")
     st.caption("원래 종결 코돈이 다른 아미노산으로 바뀌었을 때, 3'UTR에서 다음 종결 코돈을 만날 때까지 단백질이 얼마나 길어지는지 보여줍니다.")
     st.dataframe(res["stoploss_df"], use_container_width=True, hide_index=True)
